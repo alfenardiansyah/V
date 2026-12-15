@@ -1,0 +1,284 @@
+#!/bin/bash
+set -u
+
+XRAY_BIN="${XRAY_BIN:-/usr/local/bin/xray}"
+XRAY_CONFIG="${XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
+DOMAIN_FILE="/etc/xray/domain"
+DEFAULT_DOMAIN="natss.biz.id"
+R='\033[0m'
+G='\033[1;92m'
+Y='\033[1;93m'
+C='\033[1;96m'
+
+pause() {
+  read -rp "Tekan Enter untuk kembali..." _ || true
+}
+
+get_domain() {
+  local d
+  d=$(cat "$DOMAIN_FILE" 2>/dev/null | tr -d '\r\n')
+  [ -z "$d" ] && d="$DEFAULT_DOMAIN"
+  printf '%s' "$d"
+}
+
+show_status() {
+  local s state enabled
+  clear
+  echo -e "${C}=== STATUS LAYANAN ===${R}"
+  for s in xray nginx slowdns dnstt-1ftunnel slowdns-st dns-dispatcher; do
+    state=$(systemctl is-active "$s" 2>/dev/null || true)
+    enabled=$(systemctl is-enabled "$s" 2>/dev/null || true)
+    printf ' %-18s : %-10s (%s)\n' "$s" "${state:-unknown}" "${enabled:-unknown}"
+  done
+  echo
+  echo -e "${C}=== LISTENER ===${R}"
+  ss -lunp 2>/dev/null | grep -E ':(53|5300|5301|5302)\b' || echo " UDP 53/5300-5302 tidak ditemukan"
+  ss -ltnp 2>/dev/null | grep -E ':(80|10001|10005)\b' || echo " TCP 80/10001/10005 tidak ditemukan"
+  echo
+  pause
+}
+
+display_account() {
+  local uuid="$1" remark="$2"
+  local domain ip ne ns_hc ns_1f ns_st pub_hc pub_1f pub_st link
+  domain=$(get_domain)
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+  [ -z "$ip" ] && ip="-"
+  ns_hc=$(cat /etc/slowdns/ns_hc 2>/dev/null || echo "-")
+  ns_1f=$(cat /etc/slowdns/ns_1f 2>/dev/null || echo "-")
+  ns_st=$(cat /etc/slowdns/ns_st 2>/dev/null || echo "-")
+  pub_hc=$(cat /etc/slowdns/pubkey 2>/dev/null || echo "-")
+  pub_1f=$(cat /etc/slowdns/pubkey_1f 2>/dev/null || echo "-")
+  pub_st=$(cat /etc/slowdns/pubkey_st 2>/dev/null || echo "-")
+  link="vless://${uuid}@${domain}:80?encryption=none&security=none&type=ws&host=${domain}&path=%2Fvless#${remark}"
+  echo
+  echo -e "${G}=== AKUN VLESS BARU ===${R}"
+  echo " Remarks      : $remark"
+  echo " UUID         : $uuid"
+  echo " Host/Domain  : $domain"
+  echo " IP VPS       : $ip"
+  echo " Port         : 80"
+  echo " Path         : /vless"
+  echo " Network      : ws"
+  echo " TLS          : none"
+  echo " Link         : $link"
+  echo
+  echo -e "${Y}=== SLOWDNS ===${R}"
+  echo " DNS          : UDP/53"
+  echo " Upstream     : 127.0.0.1:10001"
+  echo " NS HC        : $ns_hc"
+  echo " Pubkey HC    : $pub_hc"
+  echo " NS 1F        : $ns_1f"
+  echo " Pubkey 1F    : $pub_1f"
+  echo " NS ST        : $ns_st"
+  echo " Pubkey ST    : $pub_st"
+}
+
+add_vless_account() {
+  local remark uuid bak testlog
+  clear
+  echo -e "${C}=== BUAT AKUN VLESS BARU ===${R}"
+  read -rp "Remarks (kosong = otomatis): " remark
+  if [ -z "$remark" ]; then
+    remark="vless-$(date +%Y%m%d%H%M%S)"
+  fi
+  uuid=$(cat /proc/sys/kernel/random/uuid)
+  if [ ! -f "$XRAY_CONFIG" ]; then
+    echo "Config Xray tidak ditemukan: $XRAY_CONFIG"
+    pause
+    return
+  fi
+  bak="/tmp/xray-menu-bak.$$.json"
+  testlog="/tmp/xray-menu-test.$$.log"
+  cp -a "$XRAY_CONFIG" "$bak" || { echo "Gagal membuat backup config."; pause; return; }
+
+  if ! python3 - "$XRAY_CONFIG" "$uuid" "$remark" <<'PYADD'
+import json, os, sys, tempfile
+
+path, uuid, remark = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+
+def strip_comments(src):
+    return "\n".join(l for l in src.splitlines() if not l.lstrip().startswith("#"))
+
+
+try:
+    json.loads(strip_comments(text))
+except Exception as e:
+    print(f"Config Xray tidak dapat diparse: {e}", file=sys.stderr)
+    sys.exit(1)
+
+lines = text.splitlines(keepends=True)
+idx_tag = None
+for i, line in enumerate(lines):
+    s = line.strip()
+    if s.startswith('"tag"') and '"vless"' in s:
+        idx_tag = i
+        break
+if idx_tag is None:
+    for i, line in enumerate(lines):
+        if '"port"' in line and "10001" in line:
+            idx_tag = i
+            break
+if idx_tag is None:
+    print("Inbound VLESS (tag vless / port 10001) tidak ditemukan", file=sys.stderr)
+    sys.exit(1)
+
+idx_clients = None
+for i in range(idx_tag, len(lines)):
+    if '"clients"' in lines[i] and "[" in lines[i]:
+        idx_clients = i
+        break
+if idx_clients is None:
+    print("Array clients pada inbound VLESS tidak ditemukan", file=sys.stderr)
+    sys.exit(1)
+
+in_string = False
+escape = False
+depth = 0
+started = False
+idx_close = None
+for i in range(idx_clients, len(lines)):
+    line = lines[i]
+    if line.lstrip().startswith("#"):
+        continue
+    for ch in line:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "[":
+            depth += 1
+            started = True
+        elif ch == "]":
+            depth -= 1
+            if started and depth == 0:
+                idx_close = i
+                break
+    if idx_close is not None:
+        break
+if idx_close is None:
+    print("Penutup array clients tidak ditemukan", file=sys.stderr)
+    sys.exit(1)
+
+last_idx = None
+has_content = False
+for i in range(idx_clients, idx_close):
+    stripped = lines[i].strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    if i == idx_clients:
+        after = lines[i].split("[", 1)[1].strip()
+        if after:
+            has_content = True
+            last_idx = i
+    else:
+        has_content = True
+        last_idx = i
+
+new_obj = json.dumps({"id": uuid, "email": remark}, ensure_ascii=False)
+if idx_close == idx_clients:
+    line = lines[idx_clients]
+    open_pos = line.index("[")
+    close_pos = line.rindex("]")
+    inner = line[open_pos + 1:close_pos].strip()
+    if inner:
+        prefix = line[:close_pos].rstrip()
+        if not prefix.endswith(",") and not prefix.endswith("["):
+            prefix += ","
+        lines[idx_clients] = prefix + " " + new_obj + line[close_pos:]
+    else:
+        lines[idx_clients] = line[:open_pos + 1] + new_obj + line[close_pos:]
+else:
+    indent_close = lines[idx_close][:len(lines[idx_close]) - len(lines[idx_close].lstrip())]
+    new_line = indent_close + "  " + new_obj + "\n"
+    if has_content and last_idx is not None:
+        base = lines[last_idx].rstrip("\n")
+        if not base.rstrip().endswith(","):
+            lines[last_idx] = base + ",\n"
+    lines.insert(idx_close, new_line)
+
+new_text = "".join(lines)
+try:
+    json.loads(strip_comments(new_text))
+except Exception as e:
+    print(f"Hasil edit bukan JSON valid: {e}", file=sys.stderr)
+    sys.exit(1)
+
+st = os.stat(path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".xray-", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new_text)
+    os.chmod(tmp, st.st_mode & 0o7777)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except PermissionError:
+        pass
+    os.replace(tmp, path)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PYADD
+  then
+    echo "Gagal menambahkan UUID ke config Xray."
+    rm -f "$bak"
+    pause
+    return
+  fi
+
+  if [ -x "$XRAY_BIN" ]; then
+    if ! "$XRAY_BIN" run -test -config "$XRAY_CONFIG" >"$testlog" 2>&1; then
+      echo "Config Xray tidak valid setelah edit; mengembalikan backup..."
+      cp -a "$bak" "$XRAY_CONFIG"
+      rm -f "$bak" "$testlog"
+      pause
+      return
+    fi
+    rm -f "$testlog"
+    if systemctl list-unit-files 2>/dev/null | grep -q '^xray\.service'; then
+      if ! systemctl restart xray; then
+        echo "Gagal restart xray; mengembalikan backup..."
+        cp -a "$bak" "$XRAY_CONFIG"
+        systemctl restart xray >/dev/null 2>&1 || true
+        rm -f "$bak"
+        pause
+        return
+      fi
+    fi
+  else
+    echo "PERINGATAN: $XRAY_BIN tidak ditemukan; config diperbarui tanpa restart."
+  fi
+  rm -f "$bak"
+  display_account "$uuid" "$remark"
+  pause
+}
+
+while true; do
+  clear
+  echo -e "${C}======================================${R}"
+  echo -e "${C}        AUTOSCRIPT MENU               ${R}"
+  echo -e "${C}======================================${R}"
+  echo "  1) Buat akun VLESS baru"
+  echo "  2) Cek status layanan"
+  echo "  0) Keluar"
+  echo
+  read -rp "Pilih menu: " opt || exit 0
+  case "$opt" in
+    1) add_vless_account ;;
+    2) show_status ;;
+    0|q|Q) exit 0 ;;
+    *) echo "Pilihan tidak valid."; sleep 1 ;;
+  esac
+done
